@@ -52,7 +52,7 @@ struct TransformerWeights {
     float* wq; // (layer, dim, dim) embedding => query projection for all heads combined
     float* wk; // (layer, dim or n_kv_heads*head_dim, dim) embedding => key projection for all heads combined
     float* wv; // (layer, dim or n_kv_heads*head_dim, dim) embedding => value projection for all heads combined
-    float* wo; // (layer, dim, dim) attention result from all heads concated => embedding sized output 
+    float* wo; // (layer, dim, dim) attention result projection from all heads concatenated => embedding sized output 
     // weights for ffn
     float* w1; // (layer, hidden_dim, dim) the "gated" projection
     float* w2; // (layer, dim, hidden_dim) the "down" projection
@@ -270,6 +270,30 @@ void matmul(std::vector<float>& out, std::vector<float>& in, float* w, int dim_i
     }
 }
 
+void softmax(std::vector<float>& x, int start_idx, int len) {
+    // softmax(X) = {e^(x_i) / sum(e^(x_i)) , x_i E X}
+    // subtract max value before exp for stability, does not change output
+    float exp_sum = 0.0f;
+    float max_val = *std::max_element(x.begin() + start_idx, x.begin() + start_idx + len);
+    for(int i = 0; i < len; i++) {
+        float e = expf(x[start_idx + i] - max_val);
+        exp_sum += e;
+        x[start_idx + i] = e; 
+    }
+    auto exp_sum_inv = 1.0f / exp_sum;
+    for(int i = 0; i < len; i++) {
+        x[start_idx + i] *= exp_sum_inv;
+    }
+    return;
+}
+// a = a + b for residual connections
+void accum(std::vector<float>& a, std::vector<float>& b, int len) {
+    for (int i = 0; i < len; i++) {
+        a[i] += b[i];
+    }
+    return;
+}
+
 void transformer(int token, int pos, Config* config, RunContext* ctx, TransformerWeights* weights) {
 
     // token to vector embedding, store in x
@@ -332,11 +356,82 @@ void transformer(int token, int pos, Config* config, RunContext* ctx, Transforme
             }
         }
 
-        //save key, value for this position to kv cache
+        // save key, value for this position to kv cache
+        // key_cache[layer][position][dimension]
+        // each position occupies dim floats
         int layer_offset = l * config->seq_len * dim;
         std::copy_n(ctx->k.begin(), dim, ctx->key_cache.begin() + layer_offset + pos * dim);
         std::copy_n(ctx->v.begin(), dim, ctx->value_cache.begin() + layer_offset + pos * dim);
 
+        // multihead attention. attention for the heads are independently computed.
+        // they represent parallel relationships at one level of representation
+        // whereas the layers represent sequential transformations that compose those relationships
+        int h;
+        #pragma omp parallel for private(h)
+        for(h = 0; h < config->n_heads; h++) {
+            // self_attn[pos, h] = softmax(q[pos,h] @ k[0:pos, h]^T / sqrt(head_size)) @ v[0:pos,h]
+
+            // we don't know future tokens, so an implicit causal mask is in place
+            // this is self attention, because the query, key and value are obtained from the same sequence
+            // that is why llama2 is decoder-only
+
+            // get q[pos,h] start index
+            int q_start_idx = h * head_size;
+            // get attn_h index from which computed value is stored
+            int attn_start_idx = h * config->seq_len;
+
+            for (int t = 0; t <= pos; t++) {
+                // get k[0:pos, h] start index
+                int k_start_idx = layer_offset + q_start_idx;
+                float score = 0.0f;
+                // the matmul 0:pos looks like this
+                /* [q(pos, 0) q(pos, 1) ... q(pos, head_size - 1)]      [k(0, 0) k(1, 0) ... k(pos, 0)]
+                                                                        |k(0, 1) k(1, 1) ... k(pos, 1)|
+                                                                x                       .    
+                                                                                        .    
+                                                                        [k(0, head_size - 1) k(1, head_size - 1) ... k(pos, head_size - 1)]    
+                */
+                // so each element of the score is just dot product of the row and col above
+                // the key matrix shown here is transposed, so access is column major
+                // so k(0,0) and k(0,1) are next to each other in memory
+                for (int i = 0; i < head_size; i++) {
+                    score += ctx->q[q_start_idx + i] * ctx->key_cache[k_start_idx + t * dim + i];
+                }
+                score /= sqrtf(head_size);
+                //store in att
+                ctx->att[attn_start_idx + t] = score;
+            }
+
+            // softmax the scaled dot product from [0,pos]
+            softmax(ctx->att, attn_start_idx, pos + 1);
+
+            // weighted sum of value cache from 0:pos
+            // attn_weights (1 x pos + 1) @ value (pos + 1 x head_size) = output (1 x head_size)
+            // store back into xb (head by head)
+            // xb is temporary for this layer, so need to zero-out 
+            // to avoid previous values corrupting it
+            int xb_head_idx = h * head_size;
+            std::fill(ctx->xb.begin() + xb_head_idx,
+                      ctx->xb.begin() + xb_head_idx + head_size,0);
+            
+            for(int t = 0; t <= pos; t++) {
+                //get the correct value cache start index
+                int v_start_idx = layer_offset + h * head_size + t * dim;
+                // get attention weight for this position
+                float a = ctx->att[attn_start_idx + t];
+                // accumulate weighted value into xb for positions so far
+                for (int i = 0; i < head_size; i++) {
+                    ctx->xb[xb_head_idx + i] += a * ctx->value_cache[v_start_idx + i];
+                }
+            }
+            
+            // final output projection 
+            matmul(ctx->xb2, ctx->xb, weights->wo + l * dim * dim, dim, dim);
+
+            // residual connection back into x
+            accum(ctx->x, ctx->xb2, dim);
+
+        }
     }
     return;
 }
